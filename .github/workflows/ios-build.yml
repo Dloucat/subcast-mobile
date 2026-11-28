@@ -1,8 +1,14 @@
+name: Build iOS IPA
 
-name: Build SubCast iOS
-
+# 在 GitHub 免费的 macOS 机器上编译出未签名 IPA。
+# 产物下载后，用 Sideloadly / AltStore 在你自己的 Apple ID 下签名，装进 iPhone。
 on:
   workflow_dispatch:
+    inputs:
+      note:
+        description: "本次构建的备注（可留空）"
+        required: false
+        default: ""
   push:
     branches:
       - main
@@ -16,55 +22,176 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build-ios:
-    name: Build iOS IPA
+  build:
+    name: Build unsigned IPA
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
-      - name: Checkout source
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
+      - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
 
-      - name: Setup Rust
+      - name: Setup Rust (iOS target)
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
 
-      - name: Check Xcode
-        run: xcodebuild -version
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: ios-aarch64
 
-      - name: Install dependencies
+      - name: Toolchain report
+        run: |
+          set -x
+          xcodebuild -version
+          node -v
+          npm -v
+          rustc -V
+          cargo -V
+          command -v xcodegen || brew install xcodegen
+          xcodegen --version
+
+      - name: Install JS dependencies
         run: npm ci
 
-      - name: Build unsigned iOS IPA
-        run: npx tauri ios build --no-sign --ci
-
-      - name: Prepare IPA artifact
-        shell: bash
+      - name: Tauri CLI report
         run: |
-          mkdir -p artifacts
-          IPA=$(find src-tauri/gen/apple/build \
-            -type f -name '*.ipa' -print -quit)
+          npx tauri --version
+          npx tauri ios build --help || true
 
-          if [ -z "$IPA" ]; then
-            echo "IPA file not found"
-            exit 1
+      - name: Fetch Rust crates for iOS
+        run: cargo fetch --target aarch64-apple-ios --manifest-path src-tauri/Cargo.toml
+
+      # 本地插件 plugins/mobile/ios 的 Package.swift 依赖 ../.tauri/tauri-api，
+      # 这个目录由 tauri 生成、不入库，这里从 tauri crate 源码里补上。
+      - name: Vendor Tauri Swift API into the local plugin
+        run: |
+          set -euo pipefail
+
+          V="$(awk '/^name = "tauri"$/{getline; gsub(/version = "|"/,""); print; exit}' src-tauri/Cargo.lock)"
+          echo "tauri crate version: $V"
+          test -n "$V"
+
+          SRC="$(ls -d "$HOME"/.cargo/registry/src/*/"tauri-$V" 2>/dev/null | head -1 || true)"
+          if [ -z "${SRC:-}" ] || [ ! -d "$SRC/mobile/ios-api" ]; then
+            echo "registry copy not found, downloading crate tarball from crates.io"
+            rm -rf /tmp/tauri-src && mkdir -p /tmp/tauri-src
+            curl -fsSL "https://crates.io/api/v1/crates/tauri/$V/download" -o /tmp/tauri.crate
+            tar -xzf /tmp/tauri.crate -C /tmp/tauri-src
+            SRC="/tmp/tauri-src/tauri-$V"
           fi
 
-          cp "$IPA" artifacts/SubCast.ipa
-          ls -lh artifacts/SubCast.ipa
+          test -d "$SRC/mobile/ios-api"
+          mkdir -p plugins/mobile/ios/.tauri
+          rm -rf plugins/mobile/ios/.tauri/tauri-api
+          cp -R "$SRC/mobile/ios-api" plugins/mobile/ios/.tauri/tauri-api
+          ls -la plugins/mobile/ios/.tauri/tauri-api
+
+      # 仓库里的 project.yml 生成于插件加入之前，没有把插件的 Swift 包接进去，
+      # 不接的话真机链接时会缺 MobilePlugin 等符号。
+      - name: Wire the native plugin into the Xcode project
+        working-directory: src-tauri/gen/apple
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("project.yml")
+          t = p.read_text(encoding="utf-8")
+          if "tauri-plugin-mobile:" in t:
+              print("project.yml already references the plugin")
+          else:
+              t = t.replace(
+                  "\ntargets:\n",
+                  "\npackages:\n  tauri-plugin-mobile:\n    path: ../../../plugins/mobile/ios\ntargets:\n",
+                  1,
+              )
+              head, tail = t.split("subcast-mobile_iOS:", 1)
+              tail = tail.replace(
+                  "    dependencies:\n",
+                  "    dependencies:\n      - package: tauri-plugin-mobile\n        product: tauri-plugin-mobile\n",
+                  1,
+              )
+              p.write_text(head + "subcast-mobile_iOS:" + tail, encoding="utf-8")
+              print("patched project.yml")
+          PY
+          grep -n -A2 "packages:" project.yml || true
+
+      - name: Generate Xcode project
+        working-directory: src-tauri/gen/apple
+        run: |
+          set -euo pipefail
+          # project.yml 里引用了两个构建期才生成的目录，先建出来，避免 xcodegen 校验报错
+          mkdir -p Externals
+          mkdir -p assets
+          if [ -d ../../../assets ]; then cp -R ../../../assets/. assets/ || true; fi
+          xcodegen generate --spec project.yml
+          ls -la
+
+      - name: Build unsigned IPA
+        run: |
+          set -euo pipefail
+          set -x
+
+          if CI=true npx tauri ios build --no-sign --ci; then
+            echo "tauri ios build --no-sign succeeded"
+          else
+            echo "::warning::tauri ios build --no-sign failed, falling back to plain xcodebuild"
+            cd src-tauri/gen/apple
+            TAURI_IOS_PROJECT_PATH="$PWD" TAURI_IOS_APP_NAME="SubCast" \
+            xcodebuild \
+              -project subcast-mobile.xcodeproj \
+              -scheme subcast-mobile_iOS \
+              -configuration release \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath build \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              build
+          fi
+
+      - name: Collect IPA
+        run: |
+          set -euo pipefail
+          mkdir -p out
+
+          IPA="$(find src-tauri/gen/apple -name '*.ipa' -type f | head -1 || true)"
+          if [ -n "${IPA:-}" ]; then
+            echo "found IPA: $IPA"
+            cp "$IPA" "out/SubCast-unsigned.ipa"
+          else
+            echo "::warning::no .ipa produced, packaging the .app manually"
+            APP="$(find src-tauri/gen/apple -name '*.app' -type d -path '*Release-iphoneos*' | head -1 || true)"
+            if [ -z "${APP:-}" ]; then
+              APP="$(find src-tauri/gen/apple -name '*.app' -type d -not -path '*simulator*' | head -1 || true)"
+            fi
+            test -n "${APP:-}" || { echo "::error::no .app found"; exit 1; }
+            echo "packaging $APP"
+            rm -rf /tmp/payload && mkdir -p /tmp/payload/Payload
+            cp -R "$APP" /tmp/payload/Payload/
+            (cd /tmp/payload && zip -qry "$GITHUB_WORKSPACE/out/SubCast-unsigned.ipa" Payload)
+          fi
+
+          ls -lh out/
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: SubCast-iOS-IPA
-          path: artifacts/SubCast.ipa
+          name: SubCast-unsigned-ipa
+          path: out/SubCast-unsigned.ipa
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 30
