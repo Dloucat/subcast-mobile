@@ -149,6 +149,8 @@ jobs:
 
       # 插件包声明的是 iOS 13，但它用了 iOS 15 才有的 API（sheetPresentationController、
       # sectionHeaderTopPadding），编译时按 13 校验会直接报错，抬到 15 与 App 一致。
+      # 注意：Package.swift 的 swift-tools-version 是 5.3，用不了 .iOS(.v15) 枚举
+      #（那是 5.5 才有的），只能用字符串形式 .iOS("15.0")。
       - name: Raise plugin package iOS platform to 15
         run: |
           set -euo pipefail
@@ -156,10 +158,10 @@ jobs:
           import pathlib
           p = pathlib.Path("plugins/mobile/ios/Package.swift")
           t = p.read_text(encoding="utf-8")
-          if ".iOS(.v13)" in t:
-              p.write_text(t.replace(".iOS(.v13)", ".iOS(.v15)"), encoding="utf-8")
-              print("plugin platform -> iOS 15")
-          for line in p.read_text(encoding="utf-8").splitlines():
+          for old in (".iOS(.v13)", ".iOS(.v15)", '.iOS("15.0")'):
+              t = t.replace(old, '.iOS("15.0")')
+          p.write_text(t, encoding="utf-8")
+          for line in t.splitlines():
               if "platforms" in line:
                   print(line.strip())
           PY
