@@ -95,10 +95,13 @@ jobs:
           fi
 
           test -d "$SRC/mobile/ios-api"
-          mkdir -p plugins/mobile/ios/.tauri
-          rm -rf plugins/mobile/ios/.tauri/tauri-api
+          # Package.swift 里的相对路径是 ../.tauri/tauri-api，从 plugins/mobile/ios 退一级
+          # 解析到 plugins/mobile/.tauri/tauri-api；两处都放一份，避免不同调用方式路径不一致。
+          mkdir -p plugins/mobile/ios/.tauri plugins/mobile/.tauri
+          rm -rf plugins/mobile/ios/.tauri/tauri-api plugins/mobile/.tauri/tauri-api
           cp -R "$SRC/mobile/ios-api" plugins/mobile/ios/.tauri/tauri-api
-          ls -la plugins/mobile/ios/.tauri/tauri-api
+          cp -R "$SRC/mobile/ios-api" plugins/mobile/.tauri/tauri-api
+          ls -la plugins/mobile/.tauri/tauri-api
 
       # 仓库里的 project.yml 生成于插件加入之前，没有把插件的 Swift 包接进去，
       # 不接的话真机链接时会缺 MobilePlugin 等符号。
