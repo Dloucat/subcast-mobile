@@ -53,6 +53,21 @@ jobs:
           workspaces: src-tauri -> target
           key: ios-aarch64
 
+      - name: Select Xcode 26
+        run: |
+          set -euo pipefail
+          ls -d /Applications/Xcode*.app || true
+          # 镜像默认是 Xcode 16.4，这个 App 用了 iOS 26 的 Liquid Glass（GlassEffectContainer），
+          # 必须切到 Xcode 26。
+          XC="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -n "$XC" ]; then
+            sudo xcode-select -s "$XC"
+          else
+            echo "::error::Xcode 26 not found on this runner"
+            exit 1
+          fi
+          xcodebuild -version
+
       - name: Toolchain report
         run: |
           set -x
@@ -131,6 +146,23 @@ jobs:
               print("patched project.yml")
           PY
           grep -n -A2 "packages:" project.yml || true
+
+      # 插件包声明的是 iOS 13，但它用了 iOS 15 才有的 API（sheetPresentationController、
+      # sectionHeaderTopPadding），编译时按 13 校验会直接报错，抬到 15 与 App 一致。
+      - name: Raise plugin package iOS platform to 15
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("plugins/mobile/ios/Package.swift")
+          t = p.read_text(encoding="utf-8")
+          if ".iOS(.v13)" in t:
+              p.write_text(t.replace(".iOS(.v13)", ".iOS(.v15)"), encoding="utf-8")
+              print("plugin platform -> iOS 15")
+          for line in p.read_text(encoding="utf-8").splitlines():
+              if "platforms" in line:
+                  print(line.strip())
+          PY
 
       - name: Generate Xcode project
         working-directory: src-tauri/gen/apple
